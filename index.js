@@ -28,8 +28,8 @@ const query = async (sql, params = []) => {
 // Short-lived in-memory sessions for the Flutter dashboard API.
 const appSessions = new Map();
 const roleKind = (value) => {
-  const role = String(value || '').trim().toLowerCase();
-  if (['employer', 'owner', 'admin', 'นายจ้าง', 'เจ้าของร้าน', 'ผู้จัดการ'].includes(role)) return 'employer';
+  const role = String(value || '').trim().toLowerCase().replace(/[\s_-]+/g, ' ');
+  if (['employer', 'owner', 'admin', 'head admin', 'นายจ้าง', 'เจ้าของร้าน', 'ผู้จัดการ'].includes(role)) return 'employer';
   if (['employee', 'staff', 'cashier', 'ลูกจ้าง', 'พนักงาน'].includes(role)) return 'employee';
   return null;
 };
@@ -49,6 +49,18 @@ const requireEmployer = (req, res, next) => {
 };
 
 // Flutter-only endpoints. Existing Android/Node routes below stay available.
+// Readiness probe used by the Flutter startup screen. It returns ready only
+// after both the web process and its TiDB connection can answer a query.
+app.get('/api/health', async (_req, res) => {
+  try {
+    await query('SELECT 1 AS ready');
+    return res.status(200).json({ ok: true, service: 'moosod-pos-api' });
+  } catch (err) {
+    console.error('Readiness check error:', err);
+    return res.status(503).json({ ok: false, error: 'เซิร์ฟเวอร์หรือฐานข้อมูลยังไม่พร้อม' });
+  }
+});
+
 app.post('/api/login', async (req, res) => {
   const user_id = req.body?.user_id ?? req.body?.username;
   const password = req.body?.password;
