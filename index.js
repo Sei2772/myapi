@@ -3,6 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const mysql = require('mysql2/promise');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 require('dotenv').config();
 
 const app = express();
@@ -24,6 +25,145 @@ const query = async (sql, params = []) => {
   return rows;
 };
 
+// Short-lived in-memory sessions for the Flutter dashboard API.
+const appSessions = new Map();
+const roleKind = (value) => {
+  const role = String(value || '').trim().toLowerCase();
+  if (['employer', 'owner', 'admin', 'นายจ้าง', 'เจ้าของร้าน', 'ผู้จัดการ'].includes(role)) return 'employer';
+  if (['employee', 'staff', 'cashier', 'ลูกจ้าง', 'พนักงาน'].includes(role)) return 'employee';
+  return null;
+};
+const requireAppSession = (req, res, next) => {
+  const token = (req.get('authorization') || '').replace(/^Bearer\s+/i, '');
+  const session = appSessions.get(token);
+  if (!session || session.expiresAt <= Date.now()) {
+    if (session) appSessions.delete(token);
+    return res.status(401).json({ error: 'กรุณาเข้าสู่ระบบใหม่' });
+  }
+  req.appSession = session;
+  next();
+};
+const requireEmployer = (req, res, next) => {
+  if (req.appSession?.role !== 'employer') return res.status(403).json({ error: 'รายงานยอดขายสำหรับนายจ้างเท่านั้น' });
+  next();
+};
+
+// Flutter-only endpoints. Existing Android/Node routes below stay available.
+app.post('/api/login', async (req, res) => {
+  const user_id = req.body?.user_id ?? req.body?.username;
+  const password = req.body?.password;
+  const requestedRole = roleKind(req.body?.role);
+  if (!user_id || !password || !requestedRole) return res.status(400).json({ error: 'กรอกรหัสผู้ใช้ รหัสผ่าน และเลือกประเภทบัญชี' });
+  try {
+    const users = await query('SELECT user_id,user_name,role,password FROM users WHERE user_id = ? LIMIT 1', [user_id]);
+    const user = users[0];
+    if (!user || roleKind(user.role) !== requestedRole || !(await bcrypt.compare(String(password), user.password))) {
+      return res.status(401).json({ error: 'รหัสผู้ใช้ รหัสผ่าน หรือประเภทบัญชีไม่ถูกต้อง' });
+    }
+    const token = crypto.randomBytes(40).toString('base64url');
+    const safeUser = { user_id: user.user_id, user_name: user.user_name, role: requestedRole };
+    appSessions.set(token, { ...safeUser, expiresAt: Date.now() + 12 * 60 * 60 * 1000 });
+    return res.json({ token, expires_in: 43200, user: safeUser });
+  } catch (err) {
+    console.error('Flutter login error:', err);
+    return res.status(503).json({ error: 'เข้าสู่ระบบไม่ได้ กรุณาลองใหม่' });
+  }
+});
+
+app.get('/api/me', requireAppSession, (req, res) => {
+  const { user_id, user_name, role } = req.appSession;
+  res.json({ user: { user_id, user_name, role } });
+});
+
+app.post('/api/logout', requireAppSession, (req, res) => {
+  const token = (req.get('authorization') || '').replace(/^Bearer\s+/i, '');
+  appSessions.delete(token);
+  res.json({ ok: true });
+});
+
+app.get('/api/catalog', requireAppSession, async (_req, res) => {
+  try {
+    const products = await query(`
+      SELECT p.idProduct AS id, p.ProductName AS name,
+             p.Price_gram AS price, p.quantity * 1000 AS stock,
+             p.img, p.ProductType_idProductType AS type_id,
+             t.ProductType_Name AS type_name
+      FROM product p
+      LEFT JOIN producttype t ON t.idProductType = p.ProductType_idProductType
+      WHERE p.isDeleted = 0
+      ORDER BY p.ProductName
+    `);
+    res.json({ products });
+  } catch (err) {
+    console.error('Flutter catalog error:', err);
+    res.status(503).json({ error: 'โหลดสินค้าไม่ได้ กรุณาลองใหม่' });
+  }
+});
+
+app.get('/api/dashboard', requireAppSession, requireEmployer, async (req, res) => {
+  const { from, to } = req.query;
+  const validDate = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+  if (!validDate(from) || !validDate(to) || to < from || (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000 > 366) {
+    return res.status(400).json({ error: 'ช่วงวันที่ไม่ถูกต้อง (เลือกได้ไม่เกิน 367 วัน)' });
+  }
+  try {
+    const paymentColumn = await query(`
+      SELECT COLUMN_NAME FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND COLUMN_NAME = 'payment_method'
+    `);
+    const hasPayment = paymentColumn.length > 0;
+    const method = hasPayment ? 'o.payment_method' : 'NULL';
+    const rows = await query(`
+      SELECT o.id AS order_id, DATE_FORMAT(o.created_at, '%Y-%m-%d') AS order_day,
+             ${method} AS payment_method, d.product_name, d.product_weight, d.product_price
+      FROM orders o JOIN orderdetail d ON d.order_id = o.id
+      WHERE o.created_at >= ? AND o.created_at < DATE_ADD(?, INTERVAL 1 DAY)
+        AND d.isDelete = 0
+      ORDER BY o.created_at, o.id
+    `, [`${from} 00:00:00`, `${to} 00:00:00`]);
+    const orderMap = new Map();
+    const productMap = new Map();
+    const dailyMap = new Map();
+    const money = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+    for (const row of rows) {
+      const id = String(row.order_id);
+      const order = orderMap.get(id) || { method: row.payment_method, total: 0, date: row.order_day };
+      const weight = Number(row.product_weight || 0);
+      const price = Number(row.product_price || 0);
+      const amount = weight * price;
+      order.total += amount;
+      orderMap.set(id, order);
+      const name = String(row.product_name || 'ไม่ระบุสินค้า');
+      const item = productMap.get(name) || { name, kg: 0, sales: 0 };
+      item.kg += weight; item.sales += amount; productMap.set(name, item);
+      dailyMap.set(row.order_day, (dailyMap.get(row.order_day) || 0) + amount);
+    }
+    const payments = Object.fromEntries(['cash', 'promptpay', 'grab', 'unknown'].map((key) => [key, { amount: 0, orders: 0 }]));
+    for (const order of orderMap.values()) {
+      const key = Object.hasOwn(payments, order.method) ? order.method : 'unknown';
+      payments[key].amount += order.total; payments[key].orders += 1;
+    }
+    const stockRows = await query('SELECT quantity FROM product WHERE isDeleted = 0');
+    const stockTotalKg = stockRows.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
+    const topProducts = [...productMap.values()].sort((a, b) => b.sales - a.sales).slice(0, 5).map((item) => ({ name: item.name, kg: money(item.kg), sales: money(item.sales) }));
+    const daily = [];
+    for (let time = Date.parse(`${from}T00:00:00Z`); time <= Date.parse(`${to}T00:00:00Z`); time += 86400000) {
+      const day = new Date(time).toISOString().slice(0, 10);
+      daily.push({ date: day, sales: money(dailyMap.get(day) || 0) });
+    }
+    res.json({
+      from, to, sales_total: money([...orderMap.values()].reduce((sum, order) => sum + order.total, 0)),
+      order_count: orderMap.size, stock_total_kg: money(stockTotalKg), stock_count: stockRows.length,
+      payment_method_available: hasPayment,
+      payments: Object.fromEntries(Object.entries(payments).map(([key, value]) => [key, { amount: money(value.amount), orders: value.orders }])),
+      top_products: topProducts, daily
+    });
+  } catch (err) {
+    console.error('Flutter dashboard error:', err);
+    res.status(503).json({ error: 'โหลดรายงานไม่ได้ กรุณาตรวจสอบฐานข้อมูลและการตั้งค่า' });
+  }
+});
+
 app.get('/', (req, res) => {
   res.json({ msg: 'it working!' });
 });
@@ -31,7 +171,7 @@ app.get('/', (req, res) => {
 // User endpoints
 app.get('/allUsers', async (req, res) => {
   try {
-    const users = await query('SELECT * FROM users');
+    const users = await query('SELECT user_id,user_name,role FROM users');
     res.send(users);
   } catch (err) {
     res.status(500).json({ error: true, message: 'Database error', details: err.message });
@@ -670,4 +810,3 @@ app.listen(process.env.PORT || 3000, () => {
 });
 
 module.exports = app;
-
