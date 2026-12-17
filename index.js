@@ -176,6 +176,137 @@ app.get('/api/dashboard', requireAppSession, requireEmployer, async (req, res) =
   }
 });
 
+app.get('/api/bills', requireAppSession, requireEmployer, async (req, res) => {
+  const { from, to } = req.query;
+  const validDate = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+  if (!validDate(from) || !validDate(to) || to < from) return res.status(400).json({ error: 'ช่วงวันที่ไม่ถูกต้อง' });
+  try {
+    const paymentColumn = await query(`
+      SELECT COLUMN_NAME FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'orders' AND COLUMN_NAME = 'payment_method'
+    `);
+    const payment = paymentColumn.length ? 'o.payment_method' : 'NULL';
+    const rows = await query(`
+      SELECT o.id AS order_id, DATE_FORMAT(o.created_at, '%Y-%m-%d %H:%i:%s') AS created_at,
+             o.user_id, u.user_name, ${payment} AS payment_method,
+             d.id AS detail_id, d.idProduct, d.product_name, d.product_weight, d.product_price
+      FROM orders o
+      JOIN (SELECT id FROM orders WHERE created_at >= ? AND created_at < DATE_ADD(?, INTERVAL 1 DAY)
+            ORDER BY created_at DESC, id DESC LIMIT 100) recent ON recent.id = o.id
+      JOIN orderdetail d ON d.order_id = o.id AND COALESCE(d.isDelete, 0) = 0
+      LEFT JOIN users u ON u.user_id = o.user_id
+      ORDER BY o.created_at DESC, o.id DESC, d.id
+    `, [`${from} 00:00:00`, `${to} 00:00:00`]);
+    const money = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
+    const bills = new Map();
+    for (const row of rows) {
+      const id = String(row.order_id);
+      const bill = bills.get(id) || {
+        id: row.order_id, created_at: row.created_at, user_id: row.user_id,
+        user_name: row.user_name, payment_method: row.payment_method, total: 0, items: [],
+      };
+      const weight = Number(row.product_weight || 0);
+      const price = Number(row.product_price || 0);
+      const lineTotal = money(weight * price);
+      bill.items.push({
+        id: row.detail_id, product_id: row.idProduct, name: row.product_name,
+        weight_kg: weight, price_per_kg: price, line_total: lineTotal,
+      });
+      bill.total = money(bill.total + lineTotal);
+      bills.set(id, bill);
+    }
+    return res.json({ bills: [...bills.values()], limit: 100 });
+  } catch (err) {
+    console.error('Flutter bills error:', err);
+    return res.status(503).json({ error: 'โหลดรายละเอียดบิลไม่ได้ กรุณาลองใหม่' });
+  }
+});
+
+app.get('/api/stock/history', requireAppSession, requireEmployer, async (_req, res) => {
+  try {
+    const adjustments = await query(`
+      SELECT a.operation_id, a.product_id, a.product_name,
+             COALESCE(NULLIF(a.product_name, ''), p.ProductName, CONCAT('สินค้า #', a.product_id)) AS display_name,
+             a.user_id, COALESCE(u.user_name, a.user_id, 'ไม่ระบุ') AS adjusted_by,
+             a.mode, a.weight_kg, a.before_kg, a.after_kg,
+             a.after_kg - a.before_kg AS difference_kg, a.note, a.created_at
+      FROM stock_adjustments a
+      LEFT JOIN product p ON p.idProduct = a.product_id
+      LEFT JOIN users u ON u.user_id = a.user_id
+      ORDER BY a.created_at DESC
+      LIMIT 100
+    `);
+    return res.json({ adjustments });
+  } catch (err) {
+    console.error('Stock history error:', err);
+    return res.status(503).json({ error: 'โหลดประวัติสต็อกไม่ได้ กรุณารัน stock-adjustment-migration.sql ก่อน' });
+  }
+});
+
+app.post('/api/stock/adjust', requireAppSession, requireEmployer, async (req, res) => {
+  const { product_id: productId, mode, note } = req.body || {};
+  const amount = Number(req.body?.amount_kg);
+  const operationId = String(req.body?.operation_id || '').trim();
+  if (!productId || !['receive', 'count'].includes(mode) || !Number.isFinite(amount) || amount < 0 || amount > 100000 || (mode === 'receive' && amount === 0)) {
+    return res.status(400).json({ error: 'กรอกสินค้าและน้ำหนักให้ถูกต้อง (กิโลกรัม)' });
+  }
+  if (!/^[A-Za-z0-9._:-]{8,80}$/.test(operationId)) return res.status(400).json({ error: 'รหัสรายการไม่ถูกต้อง' });
+
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [previous] = await connection.query(
+      'SELECT product_id, mode, weight_kg, before_kg, after_kg, note, created_at FROM stock_adjustments WHERE operation_id = ? LIMIT 1',
+      [operationId],
+    );
+    if (previous.length) {
+      await connection.commit();
+      const saved = previous[0];
+      return res.json({
+        ok: true, replayed: true, product_id: saved.product_id, mode: saved.mode,
+        before_kg: Number(saved.before_kg), after_kg: Number(saved.after_kg),
+        difference_kg: Number(saved.after_kg) - Number(saved.before_kg),
+      });
+    }
+
+    const [products] = await connection.query(
+      'SELECT idProduct, ProductName, quantity FROM product WHERE idProduct = ? AND isDeleted = 0 FOR UPDATE',
+      [productId],
+    );
+    if (!products.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'ไม่พบสินค้าในสต็อก' });
+    }
+    const product = products[0];
+    const roundKg = (value) => Math.round((Number(value) + Number.EPSILON) * 1000) / 1000;
+    const before = roundKg(product.quantity);
+    const entered = roundKg(amount);
+    const after = mode === 'receive' ? roundKg(before + entered) : entered;
+    const difference = roundKg(after - before);
+    const dbMode = mode === 'receive' ? 'add' : 'replace';
+    const safeNote = typeof note === 'string' ? note.trim().slice(0, 255) : '';
+    const createdAt = new Date().toISOString();
+
+    await connection.query('UPDATE product SET quantity = ? WHERE idProduct = ? AND isDeleted = 0', [after, productId]);
+    await connection.query(`
+      INSERT INTO stock_adjustments
+        (operation_id, product_id, product_name, user_id, mode, weight_kg, before_kg, after_kg, photo, photo_captured_at, note, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+    `, [operationId, String(productId), product.ProductName, String(req.appSession.user_id), dbMode, entered, before, after, safeNote || null, createdAt]);
+    await connection.commit();
+    return res.json({ ok: true, product_id: productId, product_name: product.ProductName, mode, before_kg: before, after_kg: after, difference_kg: difference, created_at: createdAt });
+  } catch (err) {
+    if (connection) {
+      try { await connection.rollback(); } catch (_) {}
+    }
+    console.error('Stock adjustment error:', err);
+    return res.status(503).json({ error: 'บันทึกสต็อกไม่สำเร็จ กรุณาตรวจสอบ migration และลองอีกครั้ง' });
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
 app.get('/', (req, res) => {
   res.json({ msg: 'it working!' });
 });
