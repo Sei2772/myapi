@@ -64,16 +64,16 @@ app.get('/api/health', async (_req, res) => {
 app.post('/api/login', async (req, res) => {
   const user_id = req.body?.user_id ?? req.body?.username;
   const password = req.body?.password;
-  const requestedRole = roleKind(req.body?.role);
-  if (!user_id || !password || !requestedRole) return res.status(400).json({ error: 'กรอกรหัสผู้ใช้ รหัสผ่าน และเลือกประเภทบัญชี' });
+  if (!user_id || !password) return res.status(400).json({ error: 'กรอกรหัสผู้ใช้และรหัสผ่าน' });
   try {
     const users = await query('SELECT user_id,user_name,role,password FROM users WHERE user_id = ? LIMIT 1', [user_id]);
     const user = users[0];
-    if (!user || roleKind(user.role) !== requestedRole || !(await bcrypt.compare(String(password), user.password))) {
-      return res.status(401).json({ error: 'รหัสผู้ใช้ รหัสผ่าน หรือประเภทบัญชีไม่ถูกต้อง' });
+    const accountRole = user ? roleKind(user.role) : null;
+    if (!user || !accountRole || !(await bcrypt.compare(String(password), user.password))) {
+      return res.status(401).json({ error: 'รหัสผู้ใช้หรือรหัสผ่านไม่ถูกต้อง หรือบัญชียังไม่มี role ที่รองรับ' });
     }
     const token = crypto.randomBytes(40).toString('base64url');
-    const safeUser = { user_id: user.user_id, user_name: user.user_name, role: requestedRole };
+    const safeUser = { user_id: user.user_id, user_name: user.user_name, role: accountRole };
     appSessions.set(token, { ...safeUser, expiresAt: Date.now() + 12 * 60 * 60 * 1000 });
     return res.json({ token, expires_in: 43200, user: safeUser });
   } catch (err) {
