@@ -258,6 +258,45 @@ app.get('/api/stock/history', requireAppSession, requireEmployer, async (req, re
   }
 });
 
+// Remove the reviewed history entry without changing the current stock balance.
+// Keep only its operation ID so a delayed retry cannot apply the adjustment again.
+app.delete('/api/stock/history/:operationId', requireAppSession, requireEmployer, async (req, res) => {
+  const operationId = String(req.params.operationId || '');
+  if (!/^[A-Za-z0-9._:-]{8,80}$/.test(operationId)) {
+    return res.status(400).json({ error: 'รหัสรายการไม่ถูกต้อง' });
+  }
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [entries] = await connection.query(
+      'SELECT operation_id FROM stock_adjustments WHERE operation_id = ? FOR UPDATE', [operationId],
+    );
+    if (!entries.length) {
+      const [reviewed] = await connection.query(
+        'SELECT operation_id FROM stock_reviewed_operations WHERE operation_id = ? FOR UPDATE', [operationId],
+      );
+      await connection.commit();
+      return reviewed.length
+        ? res.json({ ok: true, already_reviewed: true })
+        : res.status(404).json({ error: 'ไม่พบรายการประวัติสต็อก' });
+    }
+    await connection.query(
+      'INSERT INTO stock_reviewed_operations (operation_id, reviewed_at) VALUES (?, ?)',
+      [operationId, new Date().toISOString()],
+    );
+    await connection.query('DELETE FROM stock_adjustments WHERE operation_id = ?', [operationId]);
+    await connection.commit();
+    return res.json({ ok: true });
+  } catch (err) {
+    if (connection) { try { await connection.rollback(); } catch (_) {} }
+    console.error('Stock review error:', err);
+    return res.status(503).json({ error: 'ลบประวัติไม่ได้ กรุณาตรวจสอบการตั้งค่าฐานข้อมูล' });
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
 app.post('/api/stock/adjust', requireAppSession, requireEmployer, async (req, res) => {
   const { product_id: productId, mode, note } = req.body || {};
   const amount = Number(req.body?.amount_kg);
@@ -272,7 +311,7 @@ app.post('/api/stock/adjust', requireAppSession, requireEmployer, async (req, re
     connection = await pool.getConnection();
     await connection.beginTransaction();
     const [previous] = await connection.query(
-      'SELECT product_id, mode, weight_kg, before_kg, after_kg, note, created_at FROM stock_adjustments WHERE operation_id = ? LIMIT 1',
+      'SELECT product_id, mode, weight_kg, before_kg, after_kg, note, created_at FROM stock_adjustments WHERE operation_id = ? FOR UPDATE',
       [operationId],
     );
     if (previous.length) {
@@ -283,6 +322,13 @@ app.post('/api/stock/adjust', requireAppSession, requireEmployer, async (req, re
         before_kg: Number(saved.before_kg), after_kg: Number(saved.after_kg),
         difference_kg: Number(saved.after_kg) - Number(saved.before_kg),
       });
+    }
+    const [reviewed] = await connection.query(
+      'SELECT operation_id FROM stock_reviewed_operations WHERE operation_id = ? FOR UPDATE', [operationId],
+    );
+    if (reviewed.length) {
+      await connection.rollback();
+      return res.status(409).json({ error: 'รายการนี้ตรวจแล้ว กรุณาตรวจยอดก่อนบันทึกใหม่' });
     }
 
     const [products] = await connection.query(
