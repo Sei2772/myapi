@@ -222,8 +222,22 @@ app.get('/api/bills', requireAppSession, requireEmployer, async (req, res) => {
   }
 });
 
-app.get('/api/stock/history', requireAppSession, requireEmployer, async (_req, res) => {
+app.get('/api/stock/history', requireAppSession, requireEmployer, async (req, res) => {
   try {
+    const day = String(req.query.date || '').trim();
+    let dateClause = '';
+    let params = [];
+    if (day) {
+      const validDate = /^\d{4}-\d{2}-\d{2}$/.test(day)
+        && !Number.isNaN(Date.parse(`${day}T00:00:00Z`))
+        && new Date(`${day}T00:00:00Z`).toISOString().slice(0, 10) === day;
+      if (!validDate) return res.status(400).json({ error: 'รูปแบบวันที่ไม่ถูกต้อง ใช้ YYYY-MM-DD' });
+      // Business day is Thailand time (UTC+7); stored adjustment timestamps are UTC ISO strings.
+      const fromUtc = new Date(Date.parse(`${day}T00:00:00+07:00`)).toISOString();
+      const nextDay = new Date(Date.parse(`${day}T00:00:00+07:00`) + 24 * 60 * 60 * 1000).toISOString();
+      dateClause = 'WHERE a.created_at >= ? AND a.created_at < ?';
+      params = [fromUtc, nextDay];
+    }
     const adjustments = await query(`
       SELECT a.operation_id, a.product_id, a.product_name,
              COALESCE(NULLIF(a.product_name, ''), p.ProductName, CONCAT('สินค้า #', a.product_id)) AS display_name,
@@ -233,9 +247,10 @@ app.get('/api/stock/history', requireAppSession, requireEmployer, async (_req, r
       FROM stock_adjustments a
       LEFT JOIN product p ON p.idProduct = a.product_id
       LEFT JOIN users u ON u.user_id = a.user_id
+      ${dateClause}
       ORDER BY a.created_at DESC
-      LIMIT 100
-    `);
+      LIMIT ${day ? 500 : 100}
+    `, params);
     return res.json({ adjustments });
   } catch (err) {
     console.error('Stock history error:', err);
