@@ -176,6 +176,99 @@ app.get('/api/dashboard', requireAppSession, requireEmployer, async (req, res) =
   }
 });
 
+// Daily sales drill-down. Times follow the wall-clock values stored in orders.created_at,
+// as in the existing dashboard and bill reports.
+app.get('/api/sales/hourly', requireAppSession, requireEmployer, async (req, res) => {
+  const day = req.query.date;
+  const parsed = typeof day === 'string' && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(day)
+    ? Date.parse(day + 'T00:00:00Z') : NaN;
+  if (!Number.isFinite(parsed) || new Date(parsed).toISOString().slice(0, 10) !== day) {
+    return res.status(400).json({ error: 'วันที่ไม่ถูกต้อง ใช้ YYYY-MM-DD' });
+  }
+  try {
+    const rows = await query(`
+      SELECT o.id AS order_id, DATE_FORMAT(o.created_at, '%H:%i:%s') AS sale_time,
+             HOUR(o.created_at) AS sale_hour, d.idProduct AS product_id,
+             d.product_name, d.product_weight, d.product_price
+      FROM orders o JOIN orderdetail d ON d.order_id = o.id
+      WHERE o.created_at >= ? AND o.created_at < DATE_ADD(?, INTERVAL 1 DAY)
+        AND COALESCE(d.isDelete, 0) = 0
+      ORDER BY o.created_at, o.id, d.id
+    `, [day + ' 00:00:00', day + ' 00:00:00']);
+
+    // One entry per product per bill, even if it appears on multiple lines.
+    const lines = new Map();
+    for (const row of rows) {
+      const name = String(row.product_name || 'ไม่ระบุสินค้า');
+      const key = row.product_id == null ? 'name:' + name : 'id:' + String(row.product_id);
+      const lineKey = JSON.stringify([String(row.order_id), key]);
+      const line = lines.get(lineKey) || {
+        order_id: row.order_id, product_key: key, name,
+        time: row.sale_time, hour: Number(row.sale_hour), kg: 0, sales: 0,
+      };
+      const kg = Number(row.product_weight || 0);
+      const price = Number(row.product_price || 0);
+      line.kg += kg;
+      line.sales += kg * price;
+      lines.set(lineKey, line);
+    }
+    const products = new Map();
+    const hours = new Map();
+    const orders = new Set();
+    let totalSales = 0;
+    let totalKg = 0;
+    const transactions = [...lines.values()];
+    for (const line of transactions) {
+      const orderId = String(line.order_id);
+      orders.add(orderId);
+      totalSales += line.sales;
+      totalKg += line.kg;
+      const product = products.get(line.product_key) || {
+        key: line.product_key, name: line.name, kg: 0, sales: 0, orders: new Set(),
+      };
+      product.kg += line.kg;
+      product.sales += line.sales;
+      product.orders.add(orderId);
+      products.set(line.product_key, product);
+      const hour = hours.get(line.hour) || {
+        hour: line.hour, kg: 0, sales: 0, orders: new Set(), products: new Map(),
+      };
+      hour.kg += line.kg;
+      hour.sales += line.sales;
+      hour.orders.add(orderId);
+      const hourlyProduct = hour.products.get(line.product_key) || {
+        key: line.product_key, name: line.name, kg: 0, sales: 0, orders: new Set(),
+      };
+      hourlyProduct.kg += line.kg;
+      hourlyProduct.sales += line.sales;
+      hourlyProduct.orders.add(orderId);
+      hour.products.set(line.product_key, hourlyProduct);
+      hours.set(line.hour, hour);
+    }
+    const round = (n, places) => Number(n.toFixed(places));
+    const productSummary = (p) => ({
+      key: p.key, name: p.name, kg: round(p.kg, 3), sales: round(p.sales, 2), orders: p.orders.size,
+    });
+    const ranked = (items) => [...items].map(productSummary).sort((a, b) => b.sales - a.sales || b.kg - a.kg);
+    return res.json({
+      date: day,
+      totals: { sales: round(totalSales, 2), kg: round(totalKg, 3), orders: orders.size, products: products.size },
+      products: ranked(products.values()),
+      hours: [...hours.values()].sort((a, b) => a.hour - b.hour).map((h) => ({
+        hour: h.hour, kg: round(h.kg, 3), sales: round(h.sales, 2), orders: h.orders.size,
+        products: ranked(h.products.values()),
+      })),
+      transactions: transactions.map((t) => ({
+        order_id: t.order_id, product_key: t.product_key, time: t.time, hour: t.hour,
+        kg: round(t.kg, 3), sales: round(t.sales, 2),
+      })),
+    });
+  } catch (err) {
+    console.error('Hourly sales report error:', err);
+    return res.status(503).json({ error: 'โหลดรายงานรายชั่วโมงไม่ได้ กรุณาลองใหม่' });
+  }
+});
+
 app.get('/api/bills', requireAppSession, requireEmployer, async (req, res) => {
   const { from, to } = req.query;
   const validDate = (value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
